@@ -1,0 +1,26 @@
+app-id: dev.pairvol.VoidScribe
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: voidscribe
+
+# No filesystem permission needed: file open/save goes through
+# Gtk.FileChooserNative, which the portal mediates per-action without a
+# broad --filesystem grant. pandoc is vendored (vendor/pandoc/) and
+# installed under /app by `make install PREFIX=/app`, so there's no host
+# dependency to reach out for at runtime either.
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+
+modules:
+  - name: voidscribe
+    buildsystem: simple
+    build-commands:
+      - make install PREFIX=/app
+    sources:
+      - type: git
+        url: https://github.com/pairvol/VoidScribe.git
+        branch: main
