@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VoidScribe
+Comment=Minimalist document editor with DOCX/ODT support, dark cyberpunk-lofi theme
+Icon=dev.pairvol.VoidScribe
+Exec=voidscribe %F
+Terminal=false
+Categories=Utility;TextEditor;Office;
+MimeType=text/plain;text/markdown;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.oasis.opendocument.text;
+StartupNotify=true

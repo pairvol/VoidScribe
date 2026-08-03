@@ -1,0 +1,1860 @@
+#!/usr/bin/env gjs
+
+imports.gi.versions.Gtk = '4.0';
+imports.gi.versions.Gdk = '4.0';
+
+const {Gdk, Gio, GLib, GObject, Gtk, Pango} = imports.gi;
+const ByteArray = imports.byteArray;
+
+const APP_ID = GLib.getenv('VOIDSCRIBE_APP_ID') || 'dev.pairvol.VoidScribe';
+const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'voidscribe']);
+const CONFIG_FILE = GLib.build_filenamev([CONFIG_DIR, 'settings.json']);
+
+// Same hue family in both themes (cyan/teal) so light mode still reads as
+// the same app -- just re-tuned for contrast on a light background rather
+// than swapped for an unrelated accent color.
+const PALETTES = {
+    dark: {
+        bg: '#0f1218',
+        fg: '#e6edf3',
+        accent: '#39c5cf',
+        dimFg: 'rgba(230, 237, 243, 0.65)',
+    },
+    light: {
+        bg: '#fbfbfc',
+        fg: '#1f2328',
+        accent: '#0f8b96',
+        dimFg: 'rgba(31, 35, 40, 0.6)',
+    },
+};
+
+const DEFAULT_SETTINGS = {
+    fontSize: 12,
+    wordWrap: true,
+    writingMode: 'document', // 'general' (fills the window) or 'document' (page column with margins)
+    theme: 'dark', // 'dark' or 'light'
+    windowWidth: 900,
+    windowHeight: 680,
+};
+
+const DOCUMENT_PAGE_WIDTH = 720;
+// US Letter proportions (8.5x11) -- a *minimum* height, so a short document
+// still reads as a full sheet of paper instead of a stubby text box, while
+// longer documents still grow past it naturally.
+const DOCUMENT_PAGE_HEIGHT = Math.round(DOCUMENT_PAGE_WIDTH * (11 / 8.5));
+
+const CONVERTED_EXTENSIONS = ['docx', 'odt'];
+const RICH_CAPABLE_EXTENSIONS = ['md', 'markdown', 'docx', 'odt'];
+
+function loadSettings() {
+    if (!GLib.file_test(CONFIG_FILE, GLib.FileTest.EXISTS))
+        return {...DEFAULT_SETTINGS};
+    try {
+        const [ok, contents] = GLib.file_get_contents(CONFIG_FILE);
+        if (ok)
+            return {...DEFAULT_SETTINGS, ...JSON.parse(ByteArray.toString(contents))};
+    } catch (error) {
+        logError(error, 'Unable to load VoidScribe settings');
+    }
+    return {...DEFAULT_SETTINGS};
+}
+
+function saveSettings(settings) {
+    try {
+        GLib.mkdir_with_parents(CONFIG_DIR, 0o700);
+        GLib.file_set_contents(CONFIG_FILE, JSON.stringify(settings, null, 2));
+    } catch (error) {
+        logError(error, 'Unable to save VoidScribe settings');
+    }
+}
+
+function hexToRgb(hex) {
+    const n = hex.replace('#', '');
+    return [parseInt(n.slice(0, 2), 16), parseInt(n.slice(2, 4), 16), parseInt(n.slice(4, 6), 16)];
+}
+
+function hexShade(hex, amount) {
+    const [r, g, b] = hexToRgb(hex);
+    const mix = amount < 0
+        ? [r, g, b].map(v => Math.round(v * (1 + amount)))
+        : [r, g, b].map(v => Math.round(v + (255 - v) * amount));
+    return `rgb(${mix[0]}, ${mix[1]}, ${mix[2]})`;
+}
+
+function hexAlpha(hex, alpha) {
+    const [r, g, b] = hexToRgb(hex);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function countWords(text) {
+    const trimmed = text.trim();
+    return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+// GTK/Pango's line-wrapping falls back to character-by-character wrapping
+// when a line has no whitespace to break on, and that fallback is
+// catastrophically slow on very long lines (a single unbroken line of a
+// few hundred KB can peg a CPU core and hang the UI for minutes). Markdown
+// files hit this far more than plain text -- long URLs, base64 data-URI
+// images, unwrapped table rows -- so word wrap is force-disabled per-tab
+// for any file containing a line past this length, regardless of the
+// user's word-wrap preference.
+const LONG_LINE_THRESHOLD = 2000;
+
+function hasLongLine(text) {
+    let lineLength = 0;
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === '\n') {
+            lineLength = 0;
+        } else if (++lineLength > LONG_LINE_THRESHOLD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function extensionOf(file) {
+    const name = file.get_basename() || '';
+    const dot = name.lastIndexOf('.');
+    return dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function isConvertedFormat(ext) {
+    return CONVERTED_EXTENSIONS.includes(ext);
+}
+
+function pandocTargetFor(ext) {
+    return ext === 'odt' ? 'odt' : 'docx';
+}
+
+// Reused pattern from CodeEditor/bin/nce-gui's _runProcessAsync:
+// Gio.SubprocessLauncher + communicate_utf8_async. stdinText may be null
+// (no stdin) or a string to feed the process (requires STDIN_PIPE).
+function runProcessAsync(args, stdinText, callback) {
+    try {
+        const flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+            | (stdinText !== null ? Gio.SubprocessFlags.STDIN_PIPE : 0);
+        const launcher = new Gio.SubprocessLauncher({flags});
+        const process = launcher.spawnv(args);
+        process.communicate_utf8_async(stdinText, null, (proc, result) => {
+            try {
+                const [, stdout, stderr] = proc.communicate_utf8_finish(result);
+                callback(proc.get_exit_status() === 0, stdout || '', stderr || '');
+            } catch (error) {
+                callback(false, '', error.message || String(error));
+            }
+        });
+    } catch (error) {
+        callback(false, '', error.message || String(error));
+    }
+}
+
+const PANDOC_MISSING_MESSAGE = "pandoc wasn't found. Reinstall with 'make install' to restore the bundled copy, or install your own with: sudo apt install pandoc";
+
+// Checks the installed location first (~/.local/share/voidscribe/pandoc,
+// extracted from the vendored tarball by `make install` -- see
+// vendor/pandoc/README.md), then a path relative to the running script
+// itself so `./bin/voidscribe` works from a dev checkout with no install
+// step, then finally falls back to a system-installed pandoc on PATH if
+// someone has their own. Same fallback-chain pattern pv-term uses for its
+// keyboard-sound files.
+let cachedPandocPath;
+function findPandoc() {
+    if (cachedPandocPath !== undefined)
+        return cachedPandocPath;
+
+    const installed = GLib.build_filenamev([GLib.get_user_data_dir(), 'voidscribe', 'pandoc']);
+    if (GLib.file_test(installed, GLib.FileTest.IS_EXECUTABLE))
+        return (cachedPandocPath = installed);
+
+    const scriptDir = GLib.path_get_dirname(imports.system.programInvocationName);
+    const devPath = GLib.build_filenamev([scriptDir, '..', 'vendor', 'pandoc-extracted', 'pandoc']);
+    if (GLib.file_test(devPath, GLib.FileTest.IS_EXECUTABLE))
+        return (cachedPandocPath = devPath);
+
+    return (cachedPandocPath = GLib.find_program_in_path('pandoc'));
+}
+
+// The editor's buffer content IS markdown -- .txt/.md pass through as-is;
+// .docx/.odt round-trip through pandoc (markdown <-> docx/odt). This keeps
+// the door open for a later rich-text mode that renders the same markdown
+// as GtkTextTags, without changing the file formats or this pipeline.
+function readDocumentAsync(file, callback) {
+    const ext = extensionOf(file);
+    if (!isConvertedFormat(ext)) {
+        try {
+            const [ok, contents] = file.load_contents(null);
+            if (ok)
+                callback(true, ByteArray.toString(contents), '');
+            else
+                callback(false, '', 'Could not read file');
+        } catch (error) {
+            callback(false, '', error.message);
+        }
+        return;
+    }
+
+    const pandoc = findPandoc();
+    if (!pandoc) {
+        callback(false, '', PANDOC_MISSING_MESSAGE);
+        return;
+    }
+
+    runProcessAsync([pandoc, file.get_path(), '-t', 'markdown'], null, (ok, stdout, stderr) => {
+        callback(ok, stdout, ok ? '' : (stderr.trim() || 'pandoc conversion failed'));
+    });
+}
+
+function writeDocumentAsync(text, file, callback) {
+    const ext = extensionOf(file);
+    if (!isConvertedFormat(ext)) {
+        try {
+            GLib.file_set_contents(file.get_path(), text);
+            callback(true, '');
+        } catch (error) {
+            callback(false, error.message);
+        }
+        return;
+    }
+
+    const pandoc = findPandoc();
+    if (!pandoc) {
+        callback(false, PANDOC_MISSING_MESSAGE);
+        return;
+    }
+
+    const target = pandocTargetFor(ext);
+    runProcessAsync([pandoc, '-f', 'markdown', '-t', target, '-o', file.get_path()], text, (ok, stdout, stderr) => {
+        callback(ok, ok ? '' : (stderr.trim() || 'pandoc conversion failed'));
+    });
+}
+
+// ---------- rich-view: Markdown <-> tagged-buffer via pandoc's AST ----------
+//
+// Rich View shows formatting live (headers bigger/bold, **/*  hidden, real
+// bullets) directly in an editable GtkTextView -- no HTML, no WebKit. Pandoc
+// is used only as a structured parser (`-t json`, its native AST) and as
+// the reverse direction is hand-written here rather than round-tripped
+// through pandoc's own markdown writer, since the buffer's tag vocabulary
+// is deliberately small and fully known.
+//
+// v1 supports: headings, paragraphs, bold/italic, inline code, fenced code
+// blocks, and single-level bullet/ordered lists. Anything else (tables,
+// images, links, blockquotes, nested lists, ...) fails the scan below and
+// that tab falls back to raw Markdown source editing rather than risk
+// silently dropping content the buffer can't represent.
+
+function markdownToAstAsync(text, callback) {
+    const pandoc = findPandoc();
+    if (!pandoc) {
+        callback(null, PANDOC_MISSING_MESSAGE);
+        return;
+    }
+    // -smart disables pandoc's default straight-quotes-to-curly-quotes
+    // extension: with it on, an ordinary "quoted phrase" parses as a
+    // `Quoted` AST node (not the plain Str text this scanner understands),
+    // which is common enough in real prose to make Rich View fall back to
+    // source on almost any document with a quotation mark in it. Off, the
+    // quote characters just come through as literal text.
+    runProcessAsync([pandoc, '-f', 'markdown-smart', '-t', 'json'], text, (ok, stdout, stderr) => {
+        if (!ok) {
+            callback(null, stderr.trim() || 'pandoc conversion failed');
+            return;
+        }
+        try {
+            callback(JSON.parse(stdout), '');
+        } catch (error) {
+            callback(null, `Couldn't parse pandoc's output: ${error.message}`);
+        }
+    });
+}
+
+const SUPPORTED_INLINE_TYPES = new Set(['Str', 'Space', 'SoftBreak', 'LineBreak', 'Strong', 'Emph', 'Code', 'Link']);
+
+function inlinesSupported(inlines) {
+    return inlines.every(node => {
+        if (!SUPPORTED_INLINE_TYPES.has(node.t))
+            return false;
+        if (node.t === 'Strong' || node.t === 'Emph')
+            return inlinesSupported(node.c);
+        // Links aren't clickable/editable as links in v1 -- just their
+        // visible text, rendered plain and re-wrapped in [text](url) on
+        // save so the URL is never lost, planned as a real feature later.
+        if (node.t === 'Link')
+            return inlinesSupported(node.c[1]);
+        return true;
+    });
+}
+
+// A supported list item is exactly one Plain/Para block of supported
+// inlines -- no nested lists, no multi-block items (a second paragraph, an
+// embedded code block, etc.).
+function listItemSupported(blocks) {
+    if (blocks.length !== 1)
+        return false;
+    const [block] = blocks;
+    return (block.t === 'Plain' || block.t === 'Para') && inlinesSupported(block.c);
+}
+
+function astSupported(ast) {
+    if (!ast || !Array.isArray(ast.blocks))
+        return false;
+    return ast.blocks.every(block => {
+        switch (block.t) {
+            case 'Header': return inlinesSupported(block.c[2]);
+            case 'Para': case 'Plain': return inlinesSupported(block.c);
+            case 'CodeBlock': return true;
+            case 'BulletList': return block.c.every(listItemSupported);
+            case 'OrderedList': return block.c[1].every(listItemSupported);
+            default: return false;
+        }
+    });
+}
+
+// Paragraph-level tags are mutually exclusive -- exactly one per buffer
+// line, marking what kind of block that line is. Inline fmt-* tags layer
+// on top within a line's text. Every buffer line = one Markdown block or
+// list item; blank-line block separation in the source is a rendering
+// property (pixels_below_lines) here, not literal blank buffer lines, so
+// the serializer never has to guess block boundaries from whitespace.
+const TYPE_TAG_NAMES = ['type-para', 'type-h1', 'type-h2', 'type-h3', 'type-bullet', 'type-ordered', 'type-codeblock'];
+
+function codeBgFor(theme) {
+    const {bg} = PALETTES[theme] || PALETTES.dark;
+    return hexShade(bg, theme === 'light' ? -0.06 : 0.12);
+}
+
+// Gtk.TextBuffer.create_tag() with a properties dict is a PyGObject-only
+// convenience override, not part of the actual GIR API -- GJS doesn't have
+// it, so tags are built the portable way: construct Gtk.TextTag directly
+// and add it to the buffer's own tag table.
+function addTag(buffer, name, props) {
+    const tag = new Gtk.TextTag({name, ...props});
+    buffer.get_tag_table().add(tag);
+    return tag;
+}
+
+function buildRichTags(buffer, theme) {
+    const codeBg = codeBgFor(theme);
+
+    addTag(buffer, 'fmt-bold', {weight: Pango.Weight.BOLD});
+    addTag(buffer, 'fmt-italic', {style: Pango.Style.ITALIC});
+    addTag(buffer, 'fmt-code', {family: 'monospace', background: codeBg});
+
+    addTag(buffer, 'type-para', {pixels_below_lines: 10});
+    // Same relative steps as the default browser h1-h3 sizing (2em/1.5em/
+    // 1.17em) rather than the earlier closer-together 1.6/1.35/1.15 --
+    // more clearly ordered/distinguishable at a glance.
+    addTag(buffer, 'type-h1', {weight: Pango.Weight.BOLD, scale: 2.0, pixels_above_lines: 18, pixels_below_lines: 10});
+    addTag(buffer, 'type-h2', {weight: Pango.Weight.BOLD, scale: 1.5, pixels_above_lines: 15, pixels_below_lines: 8});
+    addTag(buffer, 'type-h3', {weight: Pango.Weight.BOLD, scale: 1.17, pixels_above_lines: 12, pixels_below_lines: 6});
+    addTag(buffer, 'type-bullet', {left_margin: 28, pixels_below_lines: 4});
+    addTag(buffer, 'type-ordered', {left_margin: 28, pixels_below_lines: 4});
+    // No left/right margin -- flush with paragraph text (background alone
+    // sets it apart) rather than offset at its own indent.
+    addTag(buffer, 'type-codeblock', {
+        family: 'monospace', background: codeBg,
+        pixels_above_lines: 6, pixels_below_lines: 10,
+    });
+
+    // Marks the visible "• "/"N. " prefix text of a list-item line so the
+    // serializer can identify and skip past it, rather than pattern-match
+    // the literal characters (which the user could otherwise edit into
+    // something the serializer no longer recognizes).
+    addTag(buffer, 'list-marker', {});
+}
+
+// Only backgrounds are theme-dependent; called on theme toggle instead of
+// rebuilding the tag table (GTK logs a critical warning on a duplicate
+// create_tag() call for a name that already exists).
+function refreshRichTagTheme(buffer, theme) {
+    const codeBg = codeBgFor(theme);
+    const table = buffer.get_tag_table();
+    table.lookup('fmt-code').background = codeBg;
+    table.lookup('type-codeblock').background = codeBg;
+}
+
+// AST -> buffer. Every buffer line ends up with exactly one type-* tag;
+// a CodeBlock's own text may itself contain newlines (a multi-line fenced
+// block), so "one buffer line = one block" holds for every block type
+// except code blocks, where a *consecutive run* of type-codeblock lines
+// is one block -- serializeBufferToMarkdown() mirrors that grouping.
+// LineBreak (a hard line break inside a paragraph) is collapsed to a
+// space rather than a literal newline, to keep that invariant intact --
+// a known, deliberate v1 simplification.
+// Link tags are dynamic (one per link, arbitrary name) rather than one of
+// the fixed fmt-*/type-* tags -- a global counter keeps every one ever
+// created unique across the app's lifetime, so re-rendering a buffer (the
+// tag table isn't cleared, only the text) never collides with a
+// still-registered tag from an earlier render.
+let nextLinkTagId = 1;
+let nextCodeLangTagId = 1;
+
+function registerLink(buffer, linkHrefs, href) {
+    const name = `link-${nextLinkTagId++}`;
+    addTag(buffer, name, {});
+    linkHrefs.set(name, href);
+    return name;
+}
+
+function registerCodeLang(buffer, codeLangs, lang) {
+    const name = `codelang-${nextCodeLangTagId++}`;
+    addTag(buffer, name, {});
+    codeLangs.set(name, lang);
+    return name;
+}
+
+function renderAstToBuffer(buffer, ast, linkHrefs, codeLangs) {
+    buffer.set_text('', -1);
+    let offset = 0;
+
+    const insertText = (text, tagNames) => {
+        if (text.length === 0)
+            return;
+        const start = buffer.get_iter_at_offset(offset);
+        buffer.insert(start, text, -1);
+        const newOffset = offset + [...text].length;
+        if (tagNames.length) {
+            const s = buffer.get_iter_at_offset(offset);
+            const e = buffer.get_iter_at_offset(newOffset);
+            for (const name of tagNames)
+                buffer.apply_tag_by_name(name, s, e);
+        }
+        offset = newOffset;
+    };
+
+    const insertInlines = (inlines, baseTags) => {
+        for (const node of inlines) {
+            switch (node.t) {
+                case 'Str': insertText(node.c, baseTags); break;
+                case 'Space': case 'SoftBreak': case 'LineBreak': insertText(' ', baseTags); break;
+                case 'Strong': insertInlines(node.c, [...baseTags, 'fmt-bold']); break;
+                case 'Emph': insertInlines(node.c, [...baseTags, 'fmt-italic']); break;
+                case 'Code': insertText(node.c[1], [...baseTags, 'fmt-code']); break;
+                case 'Link': {
+                    const linkTag = registerLink(buffer, linkHrefs, node.c[2][0]);
+                    insertInlines(node.c[1], [...baseTags, linkTag]);
+                    break;
+                }
+            }
+        }
+    };
+
+    const blockLine = (typeTag, renderFn) => {
+        if (offset > 0)
+            insertText('\n', []);
+        const lineStart = offset;
+        renderFn();
+        const s = buffer.get_iter_at_offset(lineStart);
+        const e = buffer.get_iter_at_offset(offset);
+        buffer.apply_tag_by_name(typeTag, s, e);
+    };
+
+    for (const block of ast.blocks) {
+        switch (block.t) {
+            case 'Header': {
+                const level = block.c[0];
+                const tag = level <= 1 ? 'type-h1' : level === 2 ? 'type-h2' : 'type-h3';
+                blockLine(tag, () => insertInlines(block.c[2], []));
+                break;
+            }
+            case 'Para': case 'Plain':
+                blockLine('type-para', () => insertInlines(block.c, []));
+                break;
+            case 'CodeBlock': {
+                const lang = block.c[0][1][0];
+                const langTag = lang ? [registerCodeLang(buffer, codeLangs, lang)] : [];
+                blockLine('type-codeblock', () => insertText(block.c[1], langTag));
+                break;
+            }
+            case 'BulletList':
+                for (const [item] of block.c) {
+                    blockLine('type-bullet', () => {
+                        insertText('• ', ['list-marker']);
+                        insertInlines(item.c, []);
+                    });
+                }
+                break;
+            case 'OrderedList': {
+                let n = block.c[0][0];
+                for (const [item] of block.c[1]) {
+                    blockLine('type-ordered', () => {
+                        insertText(`${n}. `, ['list-marker']);
+                        insertInlines(item.c, []);
+                        n++;
+                    });
+                }
+                break;
+            }
+        }
+    }
+}
+
+// buffer -> Markdown text. Mirrors renderAstToBuffer(): walks the buffer
+// line by line, reads each line's type-* tag to know what block it is,
+// and reconstructs inline **/*/`` from the fmt-* tag runs within it via
+// forward_to_tag_toggle(). Consecutive type-codeblock lines are grouped
+// into one fenced block; ordered-list numbers are regenerated from
+// position (1, 2, 3, ...) rather than trusting the visible marker text,
+// so renumbering after inserting/deleting an item just works.
+function wrapInlineRun(text, activeTags) {
+    if (activeTags.has('fmt-code'))
+        return '`' + text + '`';
+    // Escape the characters this serializer itself uses as delimiters,
+    // so plain typed text can't be misread as formatting on next open.
+    const escaped = text.replace(/\\/g, '\\\\').replace(/([*_`])/g, '\\$1');
+    if (activeTags.has('fmt-bold') && activeTags.has('fmt-italic'))
+        return '***' + escaped + '***';
+    if (activeTags.has('fmt-bold'))
+        return '**' + escaped + '**';
+    if (activeTags.has('fmt-italic'))
+        return '*' + escaped + '*';
+    return escaped;
+}
+
+// Walks [iter, end) reconstructing **/*/`` from fmt-* tag runs. A run
+// carrying a link tag (present in `linkHrefs`, keyed by tag name) is
+// handled as one whole unit rather than per-fmt-run -- its *entire* span
+// is found via forward_to_tag_toggle() on that specific tag, recursively
+// serialized for any bold/italic inside it, and the combined result
+// wrapped once in [text](url). `insideLink` prevents that recursive call
+// from trying to re-wrap the same span again (Markdown links don't nest,
+// and pandoc never emits one, but the buffer has no structural rule
+// stopping a link tag from covering a spot twice if something went wrong
+// upstream -- this just guarantees termination either way).
+function serializeInlineRange(buffer, iter, end, linkHrefs, insideLink) {
+    let out = '';
+    let cursor = iter.copy();
+    while (cursor.compare(end) < 0) {
+        const tags = cursor.get_tags();
+        const linkTag = insideLink ? null : tags.find(t => linkHrefs.has(t.name));
+        if (linkTag) {
+            const linkEnd = cursor.copy();
+            linkEnd.forward_to_tag_toggle(linkTag);
+            if (linkEnd.compare(end) > 0)
+                linkEnd.assign(end);
+            const inner = serializeInlineRange(buffer, cursor, linkEnd, linkHrefs, true);
+            out += `[${inner}](${linkHrefs.get(linkTag.name)})`;
+            cursor.assign(linkEnd);
+            continue;
+        }
+        const runStart = cursor.copy();
+        const activeFmt = new Set(tags.map(t => t.name).filter(n => n.startsWith('fmt-')));
+        const next = cursor.copy();
+        if (!next.forward_to_tag_toggle(null) || next.compare(end) > 0)
+            next.assign(end);
+        out += wrapInlineRun(buffer.get_text(runStart, next, false), activeFmt);
+        cursor.assign(next);
+    }
+    return out;
+}
+
+function serializeLineInlines(buffer, lineStart, lineEnd, linkHrefs) {
+    const markerTag = buffer.get_tag_table().lookup('list-marker');
+    const iter = lineStart.copy();
+    if (markerTag && iter.has_tag(markerTag))
+        iter.forward_to_tag_toggle(markerTag);
+    return serializeInlineRange(buffer, iter, lineEnd, linkHrefs, false);
+}
+
+function lineTypeTag(iter) {
+    const name = iter.get_tags().map(t => t.name).find(n => TYPE_TAG_NAMES.includes(n));
+    return name || 'type-para';
+}
+
+function serializeBufferToMarkdown(buffer, linkHrefs, codeLangs) {
+    const lineCount = buffer.get_line_count();
+    // {type, text} pairs rather than plain strings, so the final join can
+    // tell consecutive list items of the same kind (single newline, a
+    // tight Markdown list) apart from a real block boundary (blank line).
+    const blocks = [];
+    let codeLines = null;
+    let codeLang = '';
+    let orderedN = 0;
+
+    const flushCode = () => {
+        if (codeLines !== null) {
+            blocks.push({type: 'type-codeblock', text: '```' + codeLang + '\n' + codeLines.join('\n') + '\n```'});
+            codeLines = null;
+            codeLang = '';
+        }
+    };
+
+    for (let lineNo = 0; lineNo < lineCount; lineNo++) {
+        const start = buffer.get_iter_at_line(lineNo)[1];
+        const end = start.copy();
+        end.forward_to_line_end();
+        const type = lineTypeTag(start);
+
+        if (type === 'type-codeblock') {
+            if (codeLines === null) {
+                codeLines = [];
+                const langTagName = start.get_tags().map(t => t.name).find(n => codeLangs.has(n));
+                codeLang = langTagName ? codeLangs.get(langTagName) : '';
+            }
+            codeLines.push(buffer.get_text(start, end, false));
+            continue;
+        }
+        flushCode();
+
+        const text = serializeLineInlines(buffer, start, end, linkHrefs);
+        if (type === 'type-h1') { blocks.push({type, text: '# ' + text}); orderedN = 0; }
+        else if (type === 'type-h2') { blocks.push({type, text: '## ' + text}); orderedN = 0; }
+        else if (type === 'type-h3') { blocks.push({type, text: '### ' + text}); orderedN = 0; }
+        else if (type === 'type-bullet') { blocks.push({type, text: '- ' + text}); orderedN = 0; }
+        else if (type === 'type-ordered') { orderedN++; blocks.push({type, text: `${orderedN}. ` + text}); }
+        else { blocks.push({type, text}); orderedN = 0; }
+    }
+    flushCode();
+
+    let out = '';
+    for (let i = 0; i < blocks.length; i++) {
+        if (i > 0) {
+            const sameTightList = blocks[i].type === blocks[i - 1].type
+                && (blocks[i].type === 'type-bullet' || blocks[i].type === 'type-ordered');
+            out += sameTightList ? '\n' : '\n\n';
+        }
+        out += blocks[i].text;
+    }
+    // Standard text-file convention (and what was there before a round
+    // trip through Rich View) -- ends with a newline, not mid-line.
+    return blocks.length ? out + '\n' : out;
+}
+
+function addFormatFilters(dialog) {
+    const all = new Gtk.FileFilter({name: 'All Supported'});
+    for (const pattern of ['*.txt', '*.md', '*.markdown', '*.docx', '*.odt'])
+        all.add_pattern(pattern);
+    dialog.add_filter(all);
+
+    const text = new Gtk.FileFilter({name: 'Text'});
+    text.add_pattern('*.txt');
+    dialog.add_filter(text);
+
+    const markdown = new Gtk.FileFilter({name: 'Markdown'});
+    markdown.add_pattern('*.md');
+    markdown.add_pattern('*.markdown');
+    dialog.add_filter(markdown);
+
+    const docx = new Gtk.FileFilter({name: 'Word Document'});
+    docx.add_pattern('*.docx');
+    dialog.add_filter(docx);
+
+    const odt = new Gtk.FileFilter({name: 'OpenDocument Text'});
+    odt.add_pattern('*.odt');
+    dialog.add_filter(odt);
+
+    const anyFile = new Gtk.FileFilter({name: 'All Files'});
+    anyFile.add_pattern('*');
+    dialog.add_filter(anyFile);
+
+    dialog.set_filter(all);
+}
+
+const EditorWindow = GObject.registerClass(
+class EditorWindow extends Gtk.ApplicationWindow {
+    _init(application, startFile = null) {
+        super._init({application, title: 'VoidScribe'});
+        this.add_css_class('te-window');
+
+        this.settings = loadSettings();
+        this.set_default_size(this.settings.windowWidth, this.settings.windowHeight);
+        this.tabs = [];
+        this._untitledCount = 0;
+
+        this._buildCss();
+        this._buildChrome();
+        this._buildBody();
+        this._setupActions();
+
+        if (startFile)
+            this.loadFile(startFile);
+        else
+            this.newTab();
+
+        this.connect('close-request', () => this._onCloseRequest());
+    }
+
+    // ---------- chrome / theme ----------
+
+    _buildCss() {
+        this._css = new Gtk.CssProvider();
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(),
+            this._css,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        );
+        this._refreshCss();
+    }
+
+    _refreshCss() {
+        const {bg, fg, accent, dimFg} = PALETTES[this.settings.theme] || PALETTES.dark;
+        const cssData = `
+            window.te-window {
+                background-color: ${bg};
+            }
+            .te-chrome {
+                background-color: ${hexShade(bg, -0.35)};
+            }
+            .te-titlebar {
+                border-top: 3px solid ${accent};
+            }
+            .te-brand {
+                font-weight: 700;
+                font-size: 11pt;
+                color: ${fg};
+            }
+            .te-tabbar {
+                background-color: transparent;
+            }
+            .te-tab {
+                background-color: ${hexShade(bg, -0.5)};
+                color: ${dimFg};
+                border-radius: 8px 8px 0 0;
+                padding: 5px 10px;
+                margin: 0 1px;
+                min-height: 0;
+            }
+            .te-tab:hover {
+                background-color: ${hexShade(bg, -0.25)};
+            }
+            .te-tab.active {
+                background-color: ${bg};
+                color: ${fg};
+                box-shadow: inset 0 -2px ${accent};
+            }
+            .te-tab-close {
+                opacity: 0;
+                -gtk-icon-size: 14px;
+            }
+            .te-tab:hover .te-tab-close,
+            .te-tab.active .te-tab-close {
+                opacity: 0.6;
+            }
+            .te-action-btn {
+                color: ${dimFg};
+                border-radius: 999px;
+                min-width: 28px;
+                min-height: 28px;
+                padding: 4px;
+            }
+            .te-action-btn:hover {
+                background-color: ${hexAlpha(accent, 0.18)};
+                color: ${accent};
+            }
+            .te-formatbar {
+                background-color: ${hexShade(bg, -0.35)};
+                border-radius: 8px;
+                padding: 2px;
+            }
+            .te-format-label-btn {
+                border-radius: 6px;
+                font-size: 90%;
+                font-weight: 600;
+                padding: 4px 8px;
+            }
+            .te-content {
+                background-color: ${bg};
+            }
+            .te-editor {
+                background-color: ${bg};
+                color: ${fg};
+                caret-color: ${accent};
+                font-size: ${this.settings.fontSize}pt;
+            }
+            .te-editor text {
+                background-color: ${bg};
+            }
+            .te-editor.te-page-mode {
+                background-color: ${hexShade(bg, this.settings.theme === 'light' ? -0.03 : 0.05)};
+                border-radius: 10px;
+                box-shadow: 0 0 0 1px ${hexAlpha(accent, 0.18)}, 0 8px 24px ${hexAlpha('#000000', this.settings.theme === 'light' ? 0.15 : 0.35)};
+            }
+            .te-editor.te-page-mode text {
+                background-color: ${hexShade(bg, this.settings.theme === 'light' ? -0.03 : 0.05)};
+            }
+            .te-statusbar {
+                background-color: ${hexShade(bg, -0.35)};
+                border-top: 1px solid ${hexShade(bg, -0.5)};
+                color: ${dimFg};
+                padding: 4px 12px;
+                font-size: 90%;
+            }
+            scrolledwindow undershoot, scrolledwindow overshoot {
+                background: none;
+            }
+            scrollbar slider {
+                background-color: ${hexAlpha(accent, 0.5)};
+                border-radius: 6px;
+                min-width: 6px;
+            }
+            scrollbar slider:hover {
+                background-color: ${accent};
+            }
+        `;
+        this._css.load_from_data(cssData, cssData.length);
+    }
+
+    _buildChrome() {
+        const chrome = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 0});
+        chrome.add_css_class('te-chrome');
+
+        const titleRow = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL, spacing: 8,
+            margin_top: 6, margin_bottom: 4, margin_start: 12, margin_end: 8,
+        });
+        titleRow.add_css_class('te-titlebar');
+
+        const brand = new Gtk.Label({label: 'VoidScribe'});
+        brand.add_css_class('te-brand');
+        titleRow.append(brand);
+        titleRow.append(new Gtk.Box({hexpand: true}));
+        titleRow.append(new Gtk.WindowControls({side: Gtk.PackType.END}));
+        chrome.append(titleRow);
+
+        chrome.append(this._buildToolbarRow());
+        chrome.append(this._buildTabRow());
+
+        this.set_titlebar(new Gtk.WindowHandle({child: chrome}));
+    }
+
+    _buildToolbarRow() {
+        const row = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL, spacing: 4,
+            margin_start: 8, margin_end: 8, margin_bottom: 6,
+        });
+
+        const navBtn = (icon, tooltip, handler) => {
+            const btn = new Gtk.Button({icon_name: icon, tooltip_text: tooltip});
+            btn.add_css_class('flat');
+            btn.add_css_class('te-action-btn');
+            btn.connect('clicked', handler);
+            return btn;
+        };
+
+        row.append(navBtn('document-new-symbolic', 'New (Ctrl+N)', () => this.newTab()));
+        row.append(navBtn('document-open-symbolic', 'Open… (Ctrl+O)', () => this.openDialog()));
+        row.append(navBtn('document-save-symbolic', 'Save (Ctrl+S)', () => this.save(this.currentTab())));
+        row.append(navBtn('document-save-as-symbolic', 'Save As… (Ctrl+Shift+S)', () => this.saveAsDialog(this.currentTab())));
+        row.append(new Gtk.Box({hexpand: true}));
+
+        this._richToggleButton = navBtn('', '', () => this.toggleRichSource());
+        row.append(this._richToggleButton);
+        this._updateRichToggle();
+
+        this._writingModeButton = navBtn('', '', () => this.toggleWritingMode());
+        row.append(this._writingModeButton);
+        this._updateWritingModeButton();
+
+        this._themeButton = navBtn('', '', () => this.toggleTheme());
+        row.append(this._themeButton);
+        this._updateThemeButton();
+
+        row.append(navBtn('preferences-system-symbolic', 'Preferences (Ctrl+Shift+P)', () => this.openPreferences()));
+
+        return row;
+    }
+
+    _buildTabRow() {
+        const row = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL, spacing: 4,
+            margin_start: 8, margin_end: 8, margin_bottom: 6,
+        });
+        row.add_css_class('te-tabbar');
+
+        this._tabBar = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 0});
+        const tabScroller = new Gtk.ScrolledWindow({
+            hscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            vscrollbar_policy: Gtk.PolicyType.NEVER,
+            hexpand: true,
+            child: this._tabBar,
+        });
+        row.append(tabScroller);
+
+        const newTabButton = new Gtk.Button({icon_name: 'tab-new-symbolic', tooltip_text: 'New Tab (Ctrl+Shift+T)'});
+        newTabButton.add_css_class('flat');
+        newTabButton.add_css_class('te-action-btn');
+        newTabButton.connect('clicked', () => this.newTab());
+        row.append(newTabButton);
+
+        return row;
+    }
+
+    _buildBody() {
+        const content = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+        content.add_css_class('te-content');
+        content.vexpand = true;
+
+        content.append(this._buildFormatBar());
+
+        this.notebook = new Gtk.Notebook({
+            hexpand: true, vexpand: true,
+            scrollable: true, show_tabs: false, show_border: false,
+        });
+        this.notebook.connect('switch-page', (_nb, page) => {
+            const tab = this.tabs.find(t => t.viewStack === page);
+            if (tab)
+                this._onTabActivated(tab);
+        });
+        content.append(this.notebook);
+
+        this._status = new Gtk.Label({label: '', xalign: 0});
+        this._status.add_css_class('te-statusbar');
+        content.append(this._status);
+
+        this.set_child(content);
+    }
+
+    // The formatting submenu -- only shown for a tab currently in Rich
+    // View. Sits between the tab row and the document, like a real word
+    // processor's format bar, rather than living in the top toolbar
+    // permanently (most tabs, most of the time, won't need it).
+    _buildFormatBar() {
+        const bar = new Gtk.Box({
+            orientation: Gtk.Orientation.HORIZONTAL, spacing: 2,
+            margin_start: 8, margin_end: 8, margin_bottom: 6,
+        });
+        bar.add_css_class('te-formatbar');
+        bar.set_visible(false);
+
+        const run = handler => {
+            const tab = this.currentTab();
+            if (tab && tab.showingRich) {
+                handler(tab);
+                tab.richView.grab_focus();
+            }
+        };
+
+        const iconBtn = (icon, tooltip, handler) => {
+            const btn = new Gtk.Button({icon_name: icon, tooltip_text: tooltip});
+            btn.add_css_class('flat');
+            btn.add_css_class('te-action-btn');
+            btn.connect('clicked', () => run(handler));
+            return btn;
+        };
+
+        // No good stock icon exists for "heading level" or "code" in the
+        // system icon theme -- text labels read more clearly here anyway,
+        // same reasoning a style dropdown in a real word processor uses.
+        const labelBtn = (label, tooltip, handler) => {
+            const btn = new Gtk.Button({label, tooltip_text: tooltip});
+            btn.add_css_class('flat');
+            btn.add_css_class('te-action-btn');
+            btn.add_css_class('te-format-label-btn');
+            btn.connect('clicked', () => run(handler));
+            return btn;
+        };
+
+        bar.append(iconBtn('format-text-bold-symbolic', 'Bold', tab => tab.toggleInlineFormat('fmt-bold')));
+        bar.append(iconBtn('format-text-italic-symbolic', 'Italic', tab => tab.toggleInlineFormat('fmt-italic')));
+        bar.append(labelBtn('Code', 'Inline Code', tab => tab.toggleInlineFormat('fmt-code')));
+        bar.append(new Gtk.Separator({orientation: Gtk.Orientation.VERTICAL, margin_start: 4, margin_end: 4}));
+        bar.append(labelBtn('H1', 'Heading 1', tab => tab.setLineType('type-h1')));
+        bar.append(labelBtn('H2', 'Heading 2', tab => tab.setLineType('type-h2')));
+        bar.append(labelBtn('H3', 'Heading 3', tab => tab.setLineType('type-h3')));
+        bar.append(labelBtn('¶', 'Paragraph', tab => tab.setLineType('type-para')));
+        bar.append(new Gtk.Separator({orientation: Gtk.Orientation.VERTICAL, margin_start: 4, margin_end: 4}));
+        bar.append(iconBtn('view-list-bullet-symbolic', 'Bullet List', tab => tab.setLineType('type-bullet')));
+        bar.append(iconBtn('view-list-ordered-symbolic', 'Numbered List', tab => tab.setLineType('type-ordered')));
+        bar.append(labelBtn('{ }', 'Code Block', tab => tab.setLineType('type-codeblock')));
+
+        this._formatBar = bar;
+        return bar;
+    }
+
+    _updateFormatBarVisibility() {
+        const tab = this.currentTab();
+        this._formatBar.set_visible(!!(tab && tab.showingRich));
+    }
+
+    // ---------- tabs ----------
+
+    newTab() {
+        const tab = new EditorTab(this);
+        this.tabs.push(tab);
+        const pageIndex = this.notebook.append_page(tab.viewStack, null);
+        this._tabBar.append(tab.tabButton);
+        this.notebook.set_current_page(pageIndex);
+        this._onTabActivated(tab);
+        return tab;
+    }
+
+    _reusableBlankTab() {
+        const tab = this.currentTab();
+        return (tab && !tab.file && !tab.dirty && tab.getText().length === 0) ? tab : null;
+    }
+
+    closeTab(tab) {
+        if (!tab)
+            return;
+        if (tab.dirty) {
+            this.notebook.set_current_page(this.notebook.page_num(tab.viewStack));
+            this.confirmDiscardOrSave(
+                `"${tab.displayName()}" has unsaved changes.`,
+                () => this.save(tab, ok => { if (ok) this._removeTab(tab); }),
+                () => this._removeTab(tab)
+            );
+            return;
+        }
+        this._removeTab(tab);
+    }
+
+    _removeTab(tab) {
+        const index = this.tabs.indexOf(tab);
+        if (index === -1)
+            return;
+        this.tabs.splice(index, 1);
+        this.notebook.remove_page(this.notebook.page_num(tab.viewStack));
+        this._tabBar.remove(tab.tabButton);
+        if (this.tabs.length === 0)
+            this.close();
+    }
+
+    currentTab() {
+        return this.tabs[this.notebook.get_current_page()] || null;
+    }
+
+    selectNextTab() {
+        const n = this.notebook.get_n_pages();
+        if (n > 1)
+            this.notebook.set_current_page((this.notebook.get_current_page() + 1) % n);
+    }
+
+    selectPreviousTab() {
+        const n = this.notebook.get_n_pages();
+        if (n > 1)
+            this.notebook.set_current_page((this.notebook.get_current_page() - 1 + n) % n);
+    }
+
+    _onTabActivated(tab) {
+        for (const t of this.tabs)
+            t.tabButton.remove_css_class('active');
+        tab.tabButton.add_css_class('active');
+        this.updateTitle();
+        this.updateStatus();
+        this._updateRichToggle();
+        this._updateFormatBarVisibility();
+        if (tab.showingRich)
+            tab.richView.grab_focus();
+        else
+            tab.view.grab_focus();
+    }
+
+    nextUntitledName() {
+        this._untitledCount++;
+        return this._untitledCount === 1 ? 'Untitled' : `Untitled ${this._untitledCount}`;
+    }
+
+    updateTabLabel(tab) {
+        const marker = tab.dirty ? '*' : '';
+        const label = `${tab.displayName()}${marker}`;
+        tab.tabLabel.set_label(label.length > 22 ? `${label.slice(0, 21)}…` : label);
+    }
+
+    updateTitle() {
+        const tab = this.currentTab();
+        this.set_title(tab ? `${tab.displayName()}${tab.dirty ? '*' : ''} - VoidScribe` : 'VoidScribe');
+    }
+
+    updateStatus() {
+        const tab = this.currentTab();
+        if (!tab) {
+            this._status.set_label('');
+            return;
+        }
+        const text = tab.getText();
+        const words = countWords(text);
+        const chars = text.length;
+        const state = tab.dirty ? 'Modified' : (tab.file ? 'Saved' : 'New');
+        const wrapNote = (tab.hasLongLine && this.settings.wordWrap) ? ' · Word wrap off (long line)' : '';
+        const richNote = (!tab.showingRich && tab.richReason) ? ` · Rich View unavailable: ${tab.richReason}` : '';
+        this._status.set_label(
+            `${words} word${words === 1 ? '' : 's'} · ${chars} character${chars === 1 ? '' : 's'} — ${state}${wrapNote}${richNote}`
+        );
+    }
+
+    // ---------- open / save ----------
+
+    openDialog() {
+        const dialog = new Gtk.FileChooserNative({
+            title: 'Open', transient_for: this, modal: true,
+            action: Gtk.FileChooserAction.OPEN,
+            accept_label: 'Open', cancel_label: 'Cancel',
+        });
+        addFormatFilters(dialog);
+        dialog.connect('response', (_d, response) => {
+            if (response === Gtk.ResponseType.ACCEPT)
+                this.loadFile(dialog.get_file());
+            dialog.destroy();
+        });
+        dialog.show();
+    }
+
+    loadFile(file) {
+        const tab = this._reusableBlankTab() || this.newTab();
+        this.setBusyLabel(`Opening ${file.get_basename()}…`);
+        readDocumentAsync(file, (ok, text, error) => {
+            if (!ok) {
+                // Leave the blank tab in place rather than removing it --
+                // e.g. opening a bad file straight from the file manager
+                // (no other tab open yet) shouldn't make the window vanish.
+                this.showError(`Couldn't open "${file.get_basename()}"`, error);
+                this.updateStatus();
+                return;
+            }
+            tab.setText(text);
+            tab.file = file;
+            tab.dirty = false;
+            this.updateTabLabel(tab);
+            this.updateTitle();
+            this.updateStatus();
+
+            // Rich View opens by default for eligible files; .txt is never
+            // attempted (it isn't Markdown by convention, and coercing
+            // arbitrary text into that interpretation would be surprising).
+            // Falls back to today's source view with a status-bar note if
+            // the content doesn't fit v1's supported construct set.
+            if (!RICH_CAPABLE_EXTENSIONS.includes(extensionOf(file)))
+                return;
+            tab.renderRichFromSourceAsync(text, ok2 => {
+                if (!ok2)
+                    return;
+                tab.showingRich = true;
+                tab.viewStack.set_visible_child_name('rich');
+                tab.dirty = false;
+                if (this.currentTab() === tab) {
+                    this._updateFormatBarVisibility();
+                    this.updateTitle();
+                    this.updateStatus();
+                    tab.richView.grab_focus();
+                }
+            });
+        });
+    }
+
+    save(tab, onSaved = null) {
+        if (!tab) {
+            if (onSaved)
+                onSaved(false);
+            return;
+        }
+        if (!tab.file) {
+            this.saveAsDialog(tab, onSaved);
+            return;
+        }
+        this.setBusyLabel(`Saving ${tab.displayName()}…`);
+        writeDocumentAsync(tab.getText(), tab.file, (ok, error) => {
+            if (ok) {
+                tab.dirty = false;
+                this.updateTabLabel(tab);
+                this.updateTitle();
+                this.updateStatus();
+            } else {
+                this.showError(`Couldn't save "${tab.displayName()}"`, error);
+                this.updateStatus();
+            }
+            if (onSaved)
+                onSaved(ok);
+        });
+    }
+
+    saveAsDialog(tab, onSaved = null) {
+        if (!tab) {
+            if (onSaved)
+                onSaved(false);
+            return;
+        }
+        const dialog = new Gtk.FileChooserNative({
+            title: 'Save As', transient_for: this, modal: true,
+            action: Gtk.FileChooserAction.SAVE,
+            accept_label: 'Save', cancel_label: 'Cancel',
+        });
+        dialog.set_current_name(tab.file ? tab.file.get_basename() : `${tab.untitledName}.txt`);
+        addFormatFilters(dialog);
+        dialog.connect('response', (_d, response) => {
+            if (response === Gtk.ResponseType.ACCEPT) {
+                tab.file = dialog.get_file();
+                dialog.destroy();
+                this.save(tab, onSaved);
+                return;
+            }
+            dialog.destroy();
+            if (onSaved)
+                onSaved(false);
+        });
+        dialog.show();
+    }
+
+    setBusyLabel(text) {
+        this._status.set_label(text);
+    }
+
+    // ---------- rich view ----------
+
+    // Per-tab, not a window setting -- each tab remembers its own rich/source
+    // state independently, same as it remembers its own dirty/file state.
+    toggleRichSource() {
+        const tab = this.currentTab();
+        if (!tab)
+            return;
+        tab.toggleRichSource(ok => {
+            this._updateRichToggle();
+            this._updateFormatBarVisibility();
+            this.updateStatus();
+            if (!ok && !tab.showingRich) {
+                this.showError(
+                    "Can't switch to Rich View",
+                    `The current source ${tab.richReason || "contains formatting Rich View doesn't support"}. Fix that in source first, or keep editing here.`
+                );
+            }
+        });
+    }
+
+    _updateRichToggle() {
+        // Called once during toolbar construction, before _buildBody() has
+        // created this.notebook yet -- currentTab() needs it, so guard here
+        // rather than there (every other caller runs after full _init()).
+        const tab = this.notebook ? this.currentTab() : null;
+        const showingRich = !!(tab && tab.showingRich);
+        this._richToggleButton.set_icon_name(showingRich ? 'view-paged-symbolic' : 'format-text-bold-symbolic');
+        this._richToggleButton.set_sensitive(!tab || tab.showingRich || tab.richCapable !== false);
+        this._richToggleButton.set_tooltip_text(
+            showingRich ? 'Markdown Source (Ctrl+Shift+M)' : 'Rich View (Ctrl+Shift+M)'
+        );
+    }
+
+    // Rich tags only carry theme-dependent *background* colors (see
+    // refreshRichTagTheme) -- called on theme toggle for every tab, not
+    // just the currently visible one, so switching tabs later still shows
+    // the right colors instead of whatever theme was active when it was
+    // last built.
+    _refreshRichThemes() {
+        for (const tab of this.tabs)
+            refreshRichTagTheme(tab.richBuffer, this.settings.theme);
+    }
+
+    // ---------- writing mode ----------
+
+    toggleWritingMode() {
+        this.settings.writingMode = this.settings.writingMode === 'general' ? 'document' : 'general';
+        saveSettings(this.settings);
+        this._updateWritingModeButton();
+        for (const tab of this.tabs)
+            tab.applyWritingMode(this.settings.writingMode);
+    }
+
+    _updateWritingModeButton() {
+        const isDocument = this.settings.writingMode === 'document';
+        this._writingModeButton.set_icon_name(isDocument ? 'x-office-document-symbolic' : 'format-justify-fill-symbolic');
+        this._writingModeButton.set_tooltip_text(
+            isDocument ? 'Document Writing — page margins (click for General)' : 'General Writing — fills window (click for Document)'
+        );
+    }
+
+    // ---------- theme ----------
+
+    toggleTheme() {
+        this.settings.theme = this.settings.theme === 'dark' ? 'light' : 'dark';
+        saveSettings(this.settings);
+        this._updateThemeButton();
+        this._refreshCss();
+        this._refreshRichThemes();
+    }
+
+    _updateThemeButton() {
+        const isLight = this.settings.theme === 'light';
+        this._themeButton.set_icon_name(isLight ? 'weather-clear-symbolic' : 'weather-clear-night-symbolic');
+        this._themeButton.set_tooltip_text(isLight ? 'Light Theme (click for Dark)' : 'Dark Theme (click for Light)');
+    }
+
+    // ---------- close / quit ----------
+
+    _onCloseRequest() {
+        const dirtyTabs = this.tabs.filter(t => t.dirty);
+        if (dirtyTabs.length === 0) {
+            this._persistWindowSize();
+            return false;
+        }
+        this.confirmDiscardOrSave(
+            `${dirtyTabs.length} tab${dirtyTabs.length === 1 ? '' : 's'} have unsaved changes.`,
+            () => this._saveAllThenQuit(dirtyTabs),
+            () => { this._persistWindowSize(); this.destroy(); }
+        );
+        return true;
+    }
+
+    _saveAllThenQuit(dirtyTabs) {
+        let remaining = dirtyTabs.length;
+        let allOk = true;
+        for (const tab of dirtyTabs) {
+            this.save(tab, ok => {
+                allOk = allOk && ok;
+                remaining--;
+                if (remaining === 0) {
+                    this._persistWindowSize();
+                    if (allOk)
+                        this.destroy();
+                }
+            });
+        }
+    }
+
+    _persistWindowSize() {
+        const [width, height] = this.get_default_size();
+        this.settings.windowWidth = width;
+        this.settings.windowHeight = height;
+        saveSettings(this.settings);
+    }
+
+    // ---------- dialogs ----------
+
+    confirmDiscardOrSave(message, onSave, onDiscard) {
+        const dialog = new Gtk.MessageDialog({
+            transient_for: this, modal: true,
+            message_type: Gtk.MessageType.WARNING,
+            text: 'Unsaved Changes', secondary_text: message,
+        });
+        dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+        dialog.add_button('Discard', Gtk.ResponseType.REJECT);
+        dialog.add_button('Save', Gtk.ResponseType.ACCEPT);
+        dialog.set_default_response(Gtk.ResponseType.ACCEPT);
+        dialog.connect('response', (_d, response) => {
+            dialog.destroy();
+            if (response === Gtk.ResponseType.ACCEPT)
+                onSave();
+            else if (response === Gtk.ResponseType.REJECT)
+                onDiscard();
+        });
+        dialog.present();
+    }
+
+    showError(title, body) {
+        const dialog = new Gtk.MessageDialog({
+            transient_for: this, modal: true,
+            message_type: Gtk.MessageType.ERROR,
+            text: title, secondary_text: body || '',
+        });
+        dialog.add_button('OK', Gtk.ResponseType.OK);
+        dialog.connect('response', () => dialog.destroy());
+        dialog.present();
+    }
+
+    openPreferences() {
+        const dialog = new Gtk.Dialog({title: 'VoidScribe Preferences', transient_for: this, modal: true, default_width: 360});
+        dialog.add_button('Close', Gtk.ResponseType.CLOSE);
+
+        const content = dialog.get_content_area();
+        content.margin_top = 14;
+        content.margin_bottom = 14;
+        content.margin_start = 14;
+        content.margin_end = 14;
+        content.spacing = 10;
+        content.orientation = Gtk.Orientation.VERTICAL;
+
+        const grid = new Gtk.Grid({row_spacing: 10, column_spacing: 10});
+        content.append(grid);
+        let row = 0;
+
+        grid.attach(new Gtk.Label({label: 'Theme', xalign: 0}), 0, row, 1, 1);
+        const themeDropdown = new Gtk.DropDown({model: Gtk.StringList.new(['Dark', 'Light'])});
+        themeDropdown.set_selected(this.settings.theme === 'light' ? 1 : 0);
+        themeDropdown.connect('notify::selected', () => {
+            const theme = themeDropdown.get_selected() === 1 ? 'light' : 'dark';
+            if (theme === this.settings.theme)
+                return;
+            this.settings.theme = theme;
+            saveSettings(this.settings);
+            this._updateThemeButton();
+            this._refreshCss();
+            this._refreshRichThemes();
+        });
+        grid.attach(themeDropdown, 1, row, 1, 1);
+        row++;
+
+        grid.attach(new Gtk.Label({label: 'Writing Mode', xalign: 0}), 0, row, 1, 1);
+        const modeDropdown = new Gtk.DropDown({model: Gtk.StringList.new(['General', 'Document'])});
+        modeDropdown.set_selected(this.settings.writingMode === 'document' ? 1 : 0);
+        modeDropdown.connect('notify::selected', () => {
+            const mode = modeDropdown.get_selected() === 1 ? 'document' : 'general';
+            if (mode === this.settings.writingMode)
+                return;
+            this.settings.writingMode = mode;
+            saveSettings(this.settings);
+            this._updateWritingModeButton();
+            for (const tab of this.tabs)
+                tab.applyWritingMode(mode);
+        });
+        grid.attach(modeDropdown, 1, row, 1, 1);
+        row++;
+
+        grid.attach(new Gtk.Label({label: 'Font Size', xalign: 0}), 0, row, 1, 1);
+        const sizeScale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 8, 24, 1);
+        sizeScale.set_value(this.settings.fontSize);
+        sizeScale.set_hexpand(true);
+        sizeScale.connect('value-changed', () => {
+            this.settings.fontSize = Math.round(sizeScale.get_value());
+            saveSettings(this.settings);
+            this._refreshCss();
+        });
+        grid.attach(sizeScale, 1, row, 1, 1);
+        row++;
+
+        grid.attach(new Gtk.Label({label: 'Word Wrap', xalign: 0}), 0, row, 1, 1);
+        const wrapSwitch = new Gtk.Switch({active: this.settings.wordWrap, halign: Gtk.Align.START});
+        wrapSwitch.connect('notify::active', () => {
+            this.settings.wordWrap = wrapSwitch.get_active();
+            saveSettings(this.settings);
+            for (const tab of this.tabs)
+                tab.applyWordWrap(this.settings.wordWrap);
+        });
+        grid.attach(wrapSwitch, 1, row, 1, 1);
+        row++;
+
+        dialog.connect('response', () => dialog.destroy());
+        dialog.present();
+    }
+
+    // ---------- actions ----------
+
+    _addAction(name, callback) {
+        const action = new Gio.SimpleAction({name});
+        action.connect('activate', callback);
+        this.add_action(action);
+    }
+
+    _setupActions() {
+        this._addAction('new-tab', () => this.newTab());
+        this._addAction('close-tab', () => this.closeTab(this.currentTab()));
+        this._addAction('next-tab', () => this.selectNextTab());
+        this._addAction('previous-tab', () => this.selectPreviousTab());
+        this._addAction('open', () => this.openDialog());
+        this._addAction('save', () => this.save(this.currentTab()));
+        this._addAction('save-as', () => this.saveAsDialog(this.currentTab()));
+        this._addAction('toggle-rich-source', () => this.toggleRichSource());
+        this._addAction('preferences', () => this.openPreferences());
+        this._addAction('quit', () => this.close());
+
+        const app = this.get_application();
+        app.set_accels_for_action('win.new-tab', ['<Primary>n', '<Primary><Shift>t']);
+        app.set_accels_for_action('win.close-tab', ['<Primary>w', '<Primary><Shift>w']);
+        app.set_accels_for_action('win.next-tab', ['<Primary>Page_Down']);
+        app.set_accels_for_action('win.previous-tab', ['<Primary>Page_Up']);
+        app.set_accels_for_action('win.open', ['<Primary>o']);
+        app.set_accels_for_action('win.save', ['<Primary>s']);
+        app.set_accels_for_action('win.save-as', ['<Primary><Shift>s']);
+        app.set_accels_for_action('win.toggle-rich-source', ['<Primary><Shift>m']);
+        app.set_accels_for_action('win.preferences', ['<Primary><Shift>p']);
+        app.set_accels_for_action('win.quit', ['<Primary>q']);
+    }
+});
+
+class EditorTab {
+    constructor(window) {
+        this.window = window;
+        this.file = null;
+        this.dirty = false;
+        this.loading = false;
+        this.hasLongLine = false;
+        // richCapable: this file's content parsed cleanly into the v1
+        // supported-construct set (see astSupported()). showingRich: which
+        // of the two views (source / rich) is currently active. richReason:
+        // human-readable note for why rich isn't available, shown in the
+        // status bar -- null when richCapable is true or the file is .txt
+        // (rich mode never applies to .txt at all).
+        this.richCapable = false;
+        this.showingRich = false;
+        this.richReason = null;
+        this.pendingRichTags = new Set();
+        this.linkHrefs = new Map();
+        this.codeLangs = new Map();
+        this.untitledName = window.nextUntitledName();
+
+        this._buildTabButton();
+        this._buildView();
+        this.window.updateTabLabel(this);
+    }
+
+    displayName() {
+        return this.file ? this.file.get_basename() : this.untitledName;
+    }
+
+    _buildTabButton() {
+        this.tabButton = new Gtk.Button();
+        this.tabButton.add_css_class('flat');
+        this.tabButton.add_css_class('te-tab');
+
+        const inner = new Gtk.Box({orientation: Gtk.Orientation.HORIZONTAL, spacing: 6});
+        this.tabLabel = new Gtk.Label({
+            label: this.displayName(), single_line_mode: true,
+            max_width_chars: 16, ellipsize: Pango.EllipsizeMode.END,
+        });
+        inner.append(this.tabLabel);
+        const closeIcon = new Gtk.Image({icon_name: 'window-close-symbolic'});
+        closeIcon.add_css_class('te-tab-close');
+        inner.append(closeIcon);
+        this.tabButton.set_child(inner);
+
+        let pressX = 0;
+        const click = new Gtk.GestureClick();
+        click.connect('pressed', (_g, _n, x) => { pressX = x; });
+        this.tabButton.add_controller(click);
+        this.tabButton.connect('clicked', () => {
+            if (pressX > this.tabButton.get_width() - 22) {
+                this.window.closeTab(this);
+            } else {
+                this.window.notebook.set_current_page(this.window.notebook.page_num(this.viewStack));
+                this.window._onTabActivated(this);
+            }
+        });
+    }
+
+    _onContentChanged() {
+        if (this.loading)
+            return;
+        this.dirty = true;
+        const win = this.viewStack.get_root();
+        win.updateTabLabel(this);
+        if (win.currentTab() === this) {
+            win.updateTitle();
+            win.updateStatus();
+        }
+    }
+
+    _wrapForWritingMode(view) {
+        const wrapper = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+        wrapper.append(view);
+        return wrapper;
+    }
+
+    _buildView() {
+        this.buffer = new Gtk.TextBuffer({enable_undo: true});
+        this.view = new Gtk.TextView({
+            buffer: this.buffer,
+            hexpand: true, vexpand: true,
+            wrap_mode: this.window.settings.wordWrap ? Gtk.WrapMode.WORD_CHAR : Gtk.WrapMode.NONE,
+            monospace: false,
+        });
+        this.view.add_css_class('te-editor');
+
+        // GtkTextView implements GtkScrollable, so as a *direct* child of
+        // GtkScrolledWindow it's measured against the live viewport height
+        // -- forcing a minimum size on it there conflicts with that and
+        // logs GTK warnings. A plain (non-scrollable) wrapper Box sizes
+        // normally instead, with the ScrolledWindow auto-inserting its own
+        // Viewport to scroll it, same as any other tall content.
+        this.pageWrapper = this._wrapForWritingMode(this.view);
+        this.buffer.connect('changed', () => this._onContentChanged());
+        this.scroller = new Gtk.ScrolledWindow({hexpand: true, vexpand: true, child: this.pageWrapper});
+
+        this.richBuffer = new Gtk.TextBuffer({enable_undo: true});
+        buildRichTags(this.richBuffer, this.window.settings.theme);
+        this.richView = new Gtk.TextView({
+            buffer: this.richBuffer,
+            hexpand: true, vexpand: true,
+            wrap_mode: this.window.settings.wordWrap ? Gtk.WrapMode.WORD_CHAR : Gtk.WrapMode.NONE,
+            monospace: false,
+        });
+        this.richView.add_css_class('te-editor');
+        this.richPageWrapper = this._wrapForWritingMode(this.richView);
+        this.richBuffer.connect('changed', () => this._onContentChanged());
+        this.richBuffer.connect('insert-text', (_buf, _iter, text, len) => {
+            if (this.loading || this.pendingRichTags.size === 0 || len <= 0)
+                return;
+            // Runs *before* the default handler inserts the text, so the
+            // offset to tag has to be resolved after insertion completes --
+            // deferred to idle, at which point the just-typed range is the
+            // `len` characters immediately before the (now-updated) cursor.
+            const tags = [...this.pendingRichTags];
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                const insertMark = this.richBuffer.get_insert();
+                const end = this.richBuffer.get_iter_at_mark(insertMark);
+                const start = end.copy();
+                start.backward_chars(len);
+                for (const tag of tags)
+                    this.richBuffer.apply_tag_by_name(tag, start, end);
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        this.richScroller = new Gtk.ScrolledWindow({hexpand: true, vexpand: true, child: this.richPageWrapper});
+
+        this.applyWritingMode(this.window.settings.writingMode);
+
+        this.viewStack = new Gtk.Stack({hexpand: true, vexpand: true});
+        this.viewStack.add_named(this.scroller, 'source');
+        this.viewStack.add_named(this.richScroller, 'rich');
+        this.viewStack.set_visible_child_name('source');
+        this.viewStack._teTab = this;
+    }
+
+    // Both views are independently editable, so switching has to carry
+    // whatever changed in the view you're leaving into the one you're
+    // entering -- there's no read-only side to just regenerate from.
+    // Async because entering rich mode has to re-parse the current source
+    // through pandoc first (the source may have been hand-edited into
+    // something Rich View can no longer represent since it was last built).
+    toggleRichSource(onDone) {
+        if (this.showingRich) {
+            this.syncSourceFromRich();
+            this.showingRich = false;
+            this.viewStack.set_visible_child_name('source');
+            this.view.grab_focus();
+            if (onDone)
+                onDone(true);
+            return;
+        }
+
+        const md = this.getSourceText();
+        this.renderRichFromSourceAsync(md, ok => {
+            if (ok) {
+                this.showingRich = true;
+                this.viewStack.set_visible_child_name('rich');
+                this.richView.grab_focus();
+            }
+            if (onDone)
+                onDone(ok);
+        });
+    }
+
+    // Parses `md` and, if within the supported construct set, (re)builds
+    // richBuffer from it and reports true; otherwise leaves richBuffer
+    // untouched and reports false. Updates richCapable/richReason either
+    // way so the toolbar and status bar can reflect the current state.
+    renderRichFromSourceAsync(md, callback) {
+        markdownToAstAsync(md, (ast, error) => {
+            const supported = astSupported(ast);
+            this.richCapable = supported;
+            this.richReason = supported ? null : (error || "contains formatting Rich View doesn't support yet (tables, images, blockquotes, nested lists, or raw HTML)");
+            if (supported) {
+                this.loading = true;
+                this.linkHrefs = new Map();
+                this.codeLangs = new Map();
+                renderAstToBuffer(this.richBuffer, ast, this.linkHrefs, this.codeLangs);
+                // Same deferred-reset reasoning as setText(): this runs from
+                // an async pandoc completion, where a trailing 'changed' for
+                // this same build has intermittently been observed to land
+                // on a later main-loop turn.
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this.loading = false;
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+            const win = this.viewStack.get_root();
+            if (win) {
+                win._updateRichToggle();
+                win.updateStatus();
+            }
+            callback(supported);
+        });
+    }
+
+    syncSourceFromRich() {
+        const md = serializeBufferToMarkdown(this.richBuffer, this.linkHrefs, this.codeLangs);
+        this.loading = true;
+        this.buffer.set_text(md, -1);
+        this.loading = false;
+    }
+
+    getSourceText() {
+        const start = this.buffer.get_start_iter();
+        const end = this.buffer.get_end_iter();
+        return this.buffer.get_text(start, end, true);
+    }
+
+    // ---------- rich view editing (toolbar) ----------
+
+    // Bold/italic/code toggle over the selection; with no selection, they
+    // arm/disarm for the *next* typed text instead (see the richBuffer
+    // 'insert-text' handler in _buildView) -- cleared by toggling again, not
+    // by moving the cursor without typing, which is the one corner where
+    // this is a simplified v1 approximation of a real word processor.
+    toggleInlineFormat(tagName) {
+        const buffer = this.richBuffer;
+        const [hasSelection, start, end] = buffer.get_selection_bounds();
+        if (!hasSelection) {
+            if (this.pendingRichTags.has(tagName))
+                this.pendingRichTags.delete(tagName);
+            else
+                this.pendingRichTags.add(tagName);
+            return;
+        }
+        const tag = buffer.get_tag_table().lookup(tagName);
+        let allTagged = true;
+        const probe = start.copy();
+        while (probe.compare(end) < 0) {
+            if (!probe.has_tag(tag)) {
+                allTagged = false;
+                break;
+            }
+            probe.forward_char();
+        }
+        if (allTagged)
+            buffer.remove_tag_by_name(tagName, start, end);
+        else
+            buffer.apply_tag_by_name(tagName, start, end);
+    }
+
+    // Block-level type change (heading/paragraph/list/code block) for every
+    // line touched by the selection (or just the cursor's line with none).
+    // Clicking a type that already applies to every touched line reverts
+    // them to plain paragraphs instead -- standard toolbar toggle-button
+    // behavior.
+    setLineType(newType) {
+        const buffer = this.richBuffer;
+        const [hasSelection, selStart, selEnd] = buffer.get_selection_bounds();
+        const cursor = buffer.get_iter_at_mark(buffer.get_insert());
+        const firstLine = (hasSelection ? selStart : cursor).get_line();
+        const lastLine = (hasSelection ? selEnd : cursor).get_line();
+
+        let allSame = true;
+        for (let ln = firstLine; ln <= lastLine; ln++) {
+            if (lineTypeTag(buffer.get_iter_at_line(ln)[1]) !== newType) {
+                allSame = false;
+                break;
+            }
+        }
+        const target = allSame ? 'type-para' : newType;
+        for (let ln = firstLine; ln <= lastLine; ln++)
+            this._setSingleLineType(ln, target);
+        this._renumberOrderedLists();
+    }
+
+    _setSingleLineType(lineNo, target) {
+        const buffer = this.richBuffer;
+        let start = buffer.get_iter_at_line(lineNo)[1];
+        let end = start.copy();
+        end.forward_to_line_end();
+
+        const markerTag = buffer.get_tag_table().lookup('list-marker');
+        if (start.has_tag(markerTag)) {
+            const markerEnd = start.copy();
+            markerEnd.forward_to_tag_toggle(markerTag);
+            buffer.delete(start, markerEnd);
+            start = buffer.get_iter_at_line(lineNo)[1];
+        }
+
+        end = start.copy();
+        end.forward_to_line_end();
+        for (const t of TYPE_TAG_NAMES)
+            buffer.remove_tag_by_name(t, start, end);
+
+        if (target === 'type-bullet' || target === 'type-ordered') {
+            const marker = target === 'type-bullet' ? '• ' : '1. ';
+            buffer.insert(start, marker, -1);
+            start = buffer.get_iter_at_line(lineNo)[1];
+            const markerEnd = buffer.get_iter_at_offset(start.get_offset() + [...marker].length);
+            buffer.apply_tag_by_name('list-marker', start, markerEnd);
+            end = start.copy();
+            end.forward_to_line_end();
+        }
+        buffer.apply_tag_by_name(target, start, end);
+    }
+
+    // Regenerates every ordered-list marker's visible number from its
+    // position (1, 2, 3, ...) within its consecutive run -- called after
+    // any toolbar edit that could have added/removed/reordered items, so
+    // numbers shown always match what serialization will actually write.
+    _renumberOrderedLists() {
+        const buffer = this.richBuffer;
+        const markerTag = buffer.get_tag_table().lookup('list-marker');
+        const lineCount = buffer.get_line_count();
+        let n = 0;
+        for (let ln = 0; ln < lineCount; ln++) {
+            const start = buffer.get_iter_at_line(ln)[1];
+            if (lineTypeTag(start) !== 'type-ordered') {
+                n = 0;
+                continue;
+            }
+            n++;
+            if (!start.has_tag(markerTag))
+                continue;
+            const markerEnd = start.copy();
+            markerEnd.forward_to_tag_toggle(markerTag);
+            const wanted = `${n}. `;
+            if (buffer.get_text(start, markerEnd, false) === wanted)
+                continue;
+            buffer.delete(start, markerEnd);
+            const s2 = buffer.get_iter_at_line(ln)[1];
+            buffer.insert(s2, wanted, -1);
+            const s3 = buffer.get_iter_at_line(ln)[1];
+            const e3 = buffer.get_iter_at_offset(s3.get_offset() + [...wanted].length);
+            buffer.apply_tag_by_name('list-marker', s3, e3);
+        }
+    }
+
+    applyWordWrap(enabled) {
+        const mode = (enabled && !this.hasLongLine) ? Gtk.WrapMode.WORD_CHAR : Gtk.WrapMode.NONE;
+        this.view.set_wrap_mode(mode);
+        this.richView.set_wrap_mode(mode);
+    }
+
+    applyWritingMode(mode) {
+        for (const [wrapper, view] of [[this.pageWrapper, this.view], [this.richPageWrapper, this.richView]]) {
+            if (mode === 'document') {
+                wrapper.set_halign(Gtk.Align.CENTER);
+                wrapper.set_valign(Gtk.Align.START);
+                wrapper.set_size_request(DOCUMENT_PAGE_WIDTH, DOCUMENT_PAGE_HEIGHT);
+                view.set_top_margin(56);
+                view.set_bottom_margin(56);
+                view.set_left_margin(56);
+                view.set_right_margin(56);
+                view.add_css_class('te-page-mode');
+            } else {
+                wrapper.set_halign(Gtk.Align.FILL);
+                wrapper.set_valign(Gtk.Align.FILL);
+                wrapper.set_size_request(-1, -1);
+                view.set_top_margin(16);
+                view.set_bottom_margin(16);
+                view.set_left_margin(20);
+                view.set_right_margin(20);
+                view.remove_css_class('te-page-mode');
+            }
+        }
+    }
+
+    setText(text) {
+        this.loading = true;
+        // Wrap mode must be set *before* the text lands in the buffer --
+        // GTK's layout pass for a realized, mapped TextView is tied to the
+        // buffer insertion itself, so flipping wrap mode afterward is too
+        // late to avoid the expensive WORD_CHAR layout on a long line.
+        this.hasLongLine = hasLongLine(text);
+        this.applyWordWrap(this.window.settings.wordWrap);
+        this.buffer.set_text(text, -1);
+        // Deferred one idle cycle rather than reset immediately: GTK can
+        // deliver a trailing 'changed' for this same set_text() call on a
+        // later main-loop iteration -- observed intermittently when the
+        // load reaches here via an async completion (e.g. pandoc for
+        // .docx/.odt) rather than synchronously. Resetting `loading` right
+        // away lets that straggler mark a freshly-opened, untouched file
+        // dirty.
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this.loading = false;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Authoritative content regardless of which view is on screen -- always
+    // serializes live from richBuffer when that's the active one, rather
+    // than relying on syncSourceFromRich() having been called (save doesn't
+    // force a view switch first).
+    getText() {
+        return this.showingRich ? serializeBufferToMarkdown(this.richBuffer, this.linkHrefs, this.codeLangs) : this.getSourceText();
+    }
+}
+
+const app = new Gtk.Application({
+    application_id: APP_ID,
+    flags: Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.NON_UNIQUE,
+});
+
+app.connect('activate', application => {
+    const win = new EditorWindow(application);
+    win.present();
+});
+
+app.connect('open', (application, files) => {
+    const win = new EditorWindow(application, files[0]);
+    win.present();
+});
+
+app.run([imports.system.programInvocationName, ...ARGV]);
